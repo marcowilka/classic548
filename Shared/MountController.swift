@@ -35,7 +35,7 @@ public final class MountController {
             if let existing = SystemMounts.existingMount(for: mountBookmark)
                 ?? SystemMounts.existingMount(for: bookmark)
             {
-                if SystemMounts.isReachable(existing.mountPath) {
+                if SystemMounts.isLiveMount(existing.mountPath) {
                     mounted[bookmark.id] = existing.url
                     clearLastError(bookmark)
                     statusMessage = L10n.mounted(bookmark.displayName)
@@ -51,6 +51,10 @@ public final class MountController {
                 )
                 try? await eject(url: existing.url, force: true)
             }
+
+            // Empty leftover /Volumes/{name} (not in getmntinfo) forces macOS to use
+            // "/Volumes/{name} 1" and later EBUSY remounts against the wrong path.
+            removeLeftoverVolumeDirectory(for: mountBookmark)
 
             guard try DaemonLauncher.shared.ensureRunning() else {
                 throw MountError.daemonNotRunning
@@ -107,21 +111,7 @@ public final class MountController {
             } catch {
                 let ns = error as NSError
                 if ns.domain == NSPOSIXErrorDomain && ns.code == Int(EBUSY) {
-                    // Only force-unmount a mount that matches this bookmark identity.
-                    if let stale = SystemMounts.existingMount(for: mountBookmark)?.url
-                        ?? SystemMounts.existingMount(for: bookmark)?.url
-                        ?? expectedVolumeURL(for: mountBookmark)
-                    {
-                        let stillOurs = SystemMounts.existingMount(for: mountBookmark)?.url.path == stale.path
-                            || SystemMounts.existingMount(for: bookmark)?.url.path == stale.path
-                            || expectedVolumeURL(for: mountBookmark)?.path == stale.path
-                        if stillOurs {
-                            DiagnosticsLog.shared.info("EBUSY — force-unmounting matched \(stale.path) then retry")
-                            try? await eject(url: stale, force: true)
-                        } else {
-                            DiagnosticsLog.shared.info("EBUSY — refusing force-unmount of unmatched path \(stale.path)")
-                        }
-                    }
+                    await recoverFromEBUSY(mountBookmark: mountBookmark, bookmark: bookmark)
                     mountURL = try await mountSingleVolumeAllowingExtensionAuthRetry(resource: resource)
                 } else {
                     throw error
@@ -160,13 +150,13 @@ public final class MountController {
         for bookmark in bookmarks {
             if let existing = SystemMounts.existingMount(for: bookmark) {
                 next[bookmark.id] = existing.url
-            } else if let url = mounted[bookmark.id], SystemMounts.isReachable(url.path) {
+            } else if let url = mounted[bookmark.id], SystemMounts.isLiveMount(url.path) {
                 next[bookmark.id] = url
             }
         }
         // Keep unknown live mounts mapped if we still have the id.
         for (id, url) in mounted where next[id] == nil {
-            if SystemMounts.isReachable(url.path) {
+            if SystemMounts.isLiveMount(url.path) {
                 next[id] = url
             }
         }
@@ -186,8 +176,8 @@ public final class MountController {
     }
 
     public var hasLiveMounts: Bool {
-        !SystemMounts.classic548Mounts().filter { SystemMounts.isReachable($0.mountPath) }.isEmpty
-            || mounted.values.contains { SystemMounts.isReachable($0.path) }
+        !SystemMounts.classic548Mounts().isEmpty
+            || mounted.values.contains { SystemMounts.isLiveMount($0.path) }
     }
 
     public func reveal(_ bookmark: Bookmark) {
@@ -216,10 +206,8 @@ public final class MountController {
             onChange?()
         } catch {
             DiagnosticsLog.shared.error(error, context: "unmount")
-            // If the path is already gone, treat as success.
-            if !SystemMounts.isReachable(url.path),
-               SystemMounts.classic548Mounts().allSatisfy({ $0.mountPath != url.path })
-            {
+            // If the path is already gone from getmntinfo, treat as success.
+            if !SystemMounts.isLiveMount(url.path) {
                 mounted.removeValue(forKey: bookmark.id)
                 statusMessage = L10n.ejected(bookmark.displayName)
                 onChange?()
@@ -262,7 +250,7 @@ public final class MountController {
     }
 
     public func isMounted(_ bookmark: Bookmark) -> Bool {
-        if let url = mounted[bookmark.id], SystemMounts.isReachable(url.path) {
+        if let url = mounted[bookmark.id], SystemMounts.isLiveMount(url.path) {
             return true
         }
         return SystemMounts.existingMount(for: bookmark) != nil
@@ -360,6 +348,72 @@ public final class MountController {
         let name = bookmark.volume.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return nil }
         return URL(fileURLWithPath: "/Volumes/\(name)")
+    }
+
+    /// Force-unmount every identity-matched live mount (incl. `/Volumes/Name 1`), then
+    /// clear an empty leftover `/Volumes/Name` directory that is not in getmntinfo.
+    private func recoverFromEBUSY(mountBookmark: Bookmark, bookmark: Bookmark) async {
+        var seen = Set<String>()
+        var staleURLs: [URL] = []
+        for candidate in SystemMounts.matchingMounts(for: mountBookmark)
+            + SystemMounts.matchingMounts(for: bookmark)
+        {
+            let path = URL(fileURLWithPath: candidate.mountPath).standardizedFileURL.path
+            guard seen.insert(path).inserted else { continue }
+            staleURLs.append(candidate.url)
+        }
+
+        if staleURLs.isEmpty {
+            DiagnosticsLog.shared.info(
+                "EBUSY — no live classic548 mount matched identity; clearing leftover volume dir then retry"
+            )
+        } else {
+            for url in staleURLs {
+                DiagnosticsLog.shared.info("EBUSY — force-unmounting matched \(url.path) then retry")
+                try? await eject(url: url, force: true)
+            }
+        }
+
+        removeLeftoverVolumeDirectory(for: mountBookmark)
+    }
+
+    /// Best-effort `rmdir` of `/Volumes/{volume}` when it exists on disk but is not mounted.
+    private func removeLeftoverVolumeDirectory(for bookmark: Bookmark) {
+        guard let expected = expectedVolumeURL(for: bookmark) else { return }
+        let path = expected.path
+        guard FileManager.default.fileExists(atPath: path) else { return }
+        guard !SystemMounts.isMountedPath(path) else { return }
+
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
+            return
+        }
+
+        // Refuse non-empty leftovers — only clear the empty ghost that blocks the name.
+        if let contents = try? FileManager.default.contentsOfDirectory(atPath: path), !contents.isEmpty {
+            DiagnosticsLog.shared.info(
+                "Leftover \(path) is not empty (\(contents.count) entries) — leaving in place"
+            )
+            return
+        }
+
+        do {
+            try FileManager.default.removeItem(at: expected)
+            DiagnosticsLog.shared.info("Removed empty leftover volume directory \(path)")
+        } catch {
+            DiagnosticsLog.shared.info(
+                "Could not remove leftover \(path): \(error.localizedDescription)"
+            )
+        }
+    }
+
+    private func unmountOutputMeansAlreadyGone(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return lower.contains("not currently mounted")
+            || lower.contains("failed to find")
+            || lower.contains("does not appear to be")
+            || lower.contains("not mounted")
+            || lower.contains("no such file")
     }
 
     public func openExtensionSettings() {
@@ -569,6 +623,13 @@ public final class MountController {
     }
 
     private func eject(url: URL, force: Bool) async throws {
+        // Already gone from the mount table — nothing to do (common after Finder eject
+        // or when EBUSY recovery pointed at a leftover /Volumes/{name} directory).
+        if !SystemMounts.isLiveMount(url.path) && !SystemMounts.isMountedPath(url.path) {
+            DiagnosticsLog.shared.info("eject \(url.path): already not mounted")
+            return
+        }
+
         // Ask Finder to release the folder before unmount.
         NSWorkspace.shared.noteFileSystemChanged(url.path)
 
@@ -589,17 +650,21 @@ public final class MountController {
         for args in attempts {
             let result = await runDiskutil(args)
             lastText = result.text
-            if result.status == 0 {
+            if result.status == 0 || unmountOutputMeansAlreadyGone(result.text) {
                 // Wait briefly for the mount table to drop the entry.
                 for _ in 0..<20 {
-                    if !FileManager.default.fileExists(atPath: url.path)
-                        || !SystemMounts.isReachable(url.path)
-                    {
+                    if !SystemMounts.isLiveMount(url.path) && !SystemMounts.isMountedPath(url.path) {
                         return
                     }
                     try? await Task.sleep(nanoseconds: 50_000_000)
                 }
-                return
+                if !SystemMounts.isLiveMount(url.path) && !SystemMounts.isMountedPath(url.path) {
+                    return
+                }
+                if unmountOutputMeansAlreadyGone(result.text) {
+                    return
+                }
+                continue
             }
             DiagnosticsLog.shared.info("diskutil \(args.joined(separator: " ")): \(result.text)")
             try? await Task.sleep(nanoseconds: 150_000_000)
@@ -610,7 +675,18 @@ public final class MountController {
             "/sbin/umount",
             force ? ["-f", url.path] : [url.path]
         )
-        if umount.status == 0 { return }
+        if umount.status == 0 || unmountOutputMeansAlreadyGone(umount.text) {
+            return
+        }
+
+        // Only surface EBUSY when the path is still listed in getmntinfo.
+        if !SystemMounts.isLiveMount(url.path) && !SystemMounts.isMountedPath(url.path) {
+            DiagnosticsLog.shared.info(
+                "eject \(url.path): tools failed but path not in mount table — treating as success"
+            )
+            return
+        }
+
         DiagnosticsLog.shared.error("umount failed: \(umount.text.isEmpty ? lastText : umount.text)")
         throw POSIXError(.EBUSY)
     }

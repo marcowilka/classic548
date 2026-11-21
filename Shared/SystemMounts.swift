@@ -41,6 +41,33 @@ public enum SystemMounts {
         return entries
     }
 
+    /// True when `path` appears in getmntinfo as a classic548 mount (not merely `stat`-able).
+    public static func isLiveMount(_ path: String) -> Bool {
+        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+        return classic548Mounts().contains {
+            URL(fileURLWithPath: $0.mountPath).standardizedFileURL.path == normalized
+        }
+    }
+
+    /// True when any getmntinfo entry (any fstype) uses this mount-on path.
+    public static func isMountedPath(_ path: String) -> Bool {
+        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+        var mntbuf: UnsafeMutablePointer<statfs>?
+        let count = getmntinfo(&mntbuf, MNT_NOWAIT)
+        guard count > 0, let mntbuf else { return false }
+        for i in 0..<Int(count) {
+            let on = withUnsafePointer(to: mntbuf[i].f_mntonname) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) {
+                    String(cString: $0)
+                }
+            }
+            if URL(fileURLWithPath: on).standardizedFileURL.path == normalized {
+                return true
+            }
+        }
+        return false
+    }
+
     public static func isReachable(_ path: String) -> Bool {
         var st = stat()
         return path.withCString { stat($0, &st) == 0 }
@@ -67,9 +94,14 @@ public enum SystemMounts {
 
     /// Match a bookmark to an existing classic548 mount by host/port/volume/user only.
     public static func existingMount(for bookmark: Bookmark) -> Entry? {
+        matchingMounts(for: bookmark).first
+    }
+
+    /// All live classic548 mounts that match bookmark identity (includes `/Volumes/Name 1`).
+    public static func matchingMounts(for bookmark: Bookmark) -> [Entry] {
         let mounts = classic548Mounts()
         let volume = bookmark.volume.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !volume.isEmpty else { return nil }
+        guard !volume.isEmpty else { return [] }
 
         let hosts = allowedHosts(for: bookmark)
         let port = bookmark.port == 0 ? 548 : bookmark.port
@@ -77,8 +109,8 @@ public enum SystemMounts {
             ? ""
             : bookmark.username.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        return mounts.first { entry in
-            guard isReachable(entry.mountPath) else { return false }
+        return mounts.filter { entry in
+            guard isLiveMount(entry.mountPath) else { return false }
             guard let parsed = entry.afpComponents else { return false }
             guard parsed.volume.caseInsensitiveCompare(volume) == .orderedSame else { return false }
             let parsedPort = parsed.port == 0 ? 548 : parsed.port
