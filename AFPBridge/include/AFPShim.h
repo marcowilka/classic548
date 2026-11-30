@@ -45,6 +45,7 @@ int afp_shim_detach(AFPVolumeHandle *volume, const AFPShimURL *url);
 int afp_shim_list_volumes(AFPServerHandle server, const AFPShimURL *url, char *out_names, size_t out_size, unsigned int *out_count);
 int afp_shim_stat(AFPVolumeHandle *volume, const char *path, const AFPShimURL *url, struct stat *out_stat);
 int afp_shim_statfs(AFPVolumeHandle *volume, const char *path, const AFPShimURL *url, struct statvfs *out_stat);
+int afp_shim_probe_existing_volume(const AFPShimURL *url);
 
 int afp_shim_readdir(AFPVolumeHandle *volume, const char *path, const AFPShimURL *url,
                      int start, int count, AFPShimDirEntry *out_entries, unsigned int *out_count, int *out_eod);

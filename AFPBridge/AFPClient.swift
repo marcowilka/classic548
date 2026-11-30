@@ -29,7 +29,9 @@ public final class AFPClient: @unchecked Sendable {
     public static let maxPathUTF8Bytes = 1023
     private static let maxWriteChunk = 1 * 1024 * 1024
 
-    private let lock = NSLock()
+    // libafpsl shares one IPC connection across clients in this process.
+    private static let connectionLock = NSLock()
+    private var lock: NSLock { Self.connectionLock }
     private var server: AFPServerHandle?
     private var volume: AFPVolumeHandle?
     private var connectedURL = AFPURLComponents(host: "", volume: "")
@@ -342,7 +344,19 @@ public final class AFPClient: @unchecked Sendable {
     }
 
     public static func exitDaemon() {
+        connectionLock.lock(); defer { connectionLock.unlock() }
         _ = afp_shim_exit()
+    }
+
+    public static func probeExistingVolume(_ components: AFPURLComponents) throws {
+        var target = components
+        target.password = ""
+        target.path = "/"
+        try validateFields(target, requirePassword: false)
+        var url = makeShimURL(target)
+        connectionLock.lock(); defer { connectionLock.unlock() }
+        let rc = afp_shim_probe_existing_volume(&url)
+        if rc != 0 { throw AFPError.fromErrno(rc) }
     }
 
     private func pathOp(_ path: String, _ body: (inout AFPVolumeHandle?, UnsafePointer<CChar>, UnsafePointer<AFPShimURL>) -> Int32) throws {
@@ -358,6 +372,10 @@ public final class AFPClient: @unchecked Sendable {
     }
 
     private func makeShimURL(_ components: AFPURLComponents) -> AFPShimURL {
+        Self.makeShimURL(components)
+    }
+
+    private static func makeShimURL(_ components: AFPURLComponents) -> AFPShimURL {
         var url = AFPShimURL()
         url.port = Int32(components.port)
         assign(&url.username.0, components.username, 128)
@@ -408,7 +426,7 @@ public final class AFPClient: @unchecked Sendable {
         volume = nil
     }
 
-    private func assign(_ dest: UnsafeMutablePointer<CChar>, _ value: String, _ max: Int) {
+    private static func assign(_ dest: UnsafeMutablePointer<CChar>, _ value: String, _ max: Int) {
         memset(dest, 0, max)
         value.withCString { src in
             strncpy(dest, src, max - 1)

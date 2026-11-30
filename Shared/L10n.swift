@@ -48,6 +48,8 @@ public enum L10n {
     public static var quit: String { t("menu.quit") }
     public static var helperMissing: String { t("menu.helperMissing") }
     public static var notMounted: String { t("menu.notMounted") }
+    public static var offline: String { t("menu.offline") }
+    public static var checkingConnection: String { t("menu.checkingConnection") }
 
     // Diagnostics
     public static var diagnosticsTitle: String { t("diagnostics.title") }

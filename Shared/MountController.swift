@@ -7,19 +7,54 @@ import FSKit
 public final class MountController {
     public static let shared = MountController()
 
-    public private(set) var mounted: [UUID: URL] = [:]
+    enum ConnectionState: Equatable {
+        case disconnected, checking, connected, offline
+    }
+
+    private struct MountBinding: Equatable {
+        let bookmarkURL: String
+        let entry: SystemMounts.Entry
+    }
+
+    private var mounted: [UUID: MountBinding] = [:]
+    private var resolvedHosts: [String: String] = [:]
+    private var verifiedConnections: [SystemMounts.Entry: Bool] = [:]
+    private var networkGeneration = 0
+    private var pendingProbes = Set<SystemMounts.Entry>()
+    private let probeQueue = DispatchQueue(label: "de.marcowilka.classic548.AFPHealth", qos: .utility)
+    private var busyBookmarks = Set<UUID>()
+    private var mountingTargets = Set<String>()
+    private var ejecting = Set<SystemMounts.Entry>()
+    private var manuallyDisconnected = Set<UUID>()
     public var statusMessage: String = L10n.ready
     public var onChange: (() -> Void)?
 
     private let extensionBundleID = AppConstants.fsExtensionBundleID
 
     public func mount(_ bookmark: Bookmark, password: String?) async {
+        await mount(bookmark, password: password, automatic: false)
+    }
+
+    private func mount(_ bookmark: Bookmark, password: String?, automatic: Bool) async {
+        guard busyBookmarks.insert(bookmark.id).inserted else { return }
+        defer {
+            busyBookmarks.remove(bookmark.id)
+            onChange?()
+        }
+        if !automatic {
+            manuallyDisconnected.remove(bookmark.id)
+        }
+        onChange?()
+
         DiagnosticsLog.shared.info("Mount requested: \(bookmark.displayName) → \(bookmark.afpURLString)")
         do {
             try await preflightFSKit()
+            try Task.checkCancellation()
 
             // Prefer IPv4 for *.local — IPv6-first mDNS often yields EHOSTUNREACH on Synology.
-            let connectHost = HostResolver.preferredAFPHost(bookmark.host)
+            let connectHost = await Task.detached { HostResolver.preferredAFPHost(bookmark.host) }.value
+            try Task.checkCancellation()
+            resolvedHosts[bookmark.host] = connectHost
             if connectHost != bookmark.host {
                 DiagnosticsLog.shared.info("Resolved \(bookmark.host) → \(connectHost) (IPv4)")
             }
@@ -30,35 +65,39 @@ public final class MountController {
                 mountBookmark.username = ""
             }
 
-            // Adopt / clear BEFORE touching the daemon — restarting afpsld under a
-            // live /Volumes mount is what produced EINVAL + EBUSY loops.
-            if let existing = SystemMounts.existingMount(for: mountBookmark)
-                ?? SystemMounts.existingMount(for: bookmark)
-            {
-                if SystemMounts.isLiveMount(existing.mountPath) {
-                    mounted[bookmark.id] = existing.url
-                    clearLastError(bookmark)
-                    statusMessage = L10n.mounted(bookmark.displayName)
-                    DiagnosticsLog.shared.info(
-                        "Adopted existing mount at \(existing.mountPath) (\(existing.from))"
-                    )
-                    presentInFinder(existing.url)
-                    onChange?()
+            let mountTarget = mountBookmark.afpURLString.lowercased()
+            guard mountingTargets.insert(mountTarget).inserted else { return }
+            defer { mountingTargets.remove(mountTarget) }
+
+            let generation = networkGeneration
+            let existing = mountEntry(for: bookmark)
+            if let existing {
+                guard !ejecting.contains(existing) else { return }
+                let reachable: Bool
+                if verifiedConnections[existing] == true {
+                    reachable = true
+                } else if verifiedConnections[existing] == false,
+                          automatic || pendingProbes.contains(existing) {
+                    reachable = false
+                } else if let result = await probe(existing), !Task.isCancelled,
+                          generation == networkGeneration {
+                    applyProbeResult(result, to: existing)
+                    reachable = result
+                } else {
                     return
                 }
-                DiagnosticsLog.shared.info(
-                    "Dead mount at \(existing.mountPath) — force-unmounting before remount"
-                )
-                try? await eject(url: existing.url, force: true)
+
+                if reachable, mountEntry(for: bookmark) == existing {
+                    clearLastError(bookmark)
+                    if !automatic { presentInFinder(existing.url) }
+                    return
+                }
             }
 
-            // Empty leftover /Volumes/{name} (not in getmntinfo) forces macOS to use
-            // "/Volumes/{name} 1" and later EBUSY remounts against the wrong path.
-            removeLeftoverVolumeDirectory(for: mountBookmark)
-
-            guard try DaemonLauncher.shared.ensureRunning() else {
+            guard try await Task.detached(operation: { try DaemonLauncher.shared.ensureRunning() }).value else {
                 throw MountError.daemonNotRunning
             }
+            try Task.checkCancellation()
             DiagnosticsLog.shared.info("afpsld is running")
 
             if bookmark.guestAccess {
@@ -97,6 +136,18 @@ public final class MountController {
             }
 
             try await preflightNetwork(host: connectHost, port: bookmark.port)
+            try Task.checkCancellation()
+
+            if let current = mountEntry(for: bookmark) {
+                guard current == existing, generation == networkGeneration,
+                      verifiedConnections[current] == false, ejecting.insert(current).inserted else { return }
+                defer { ejecting.remove(current) }
+                try await eject(current, allowForceFallback: false)
+                reconcileMountedVolumes()
+            }
+            guard mountEntry(for: bookmark) == nil else { return }
+            try Task.checkCancellation()
+            removeLeftoverVolumeDirectory(for: mountBookmark)
 
             guard let finalURL = URL(string: mountBookmark.afpURLString) else {
                 fail("Invalid AFP URL", bookmark: bookmark)
@@ -110,19 +161,27 @@ public final class MountController {
                 mountURL = try await mountSingleVolumeAllowingExtensionAuthRetry(resource: resource)
             } catch {
                 let ns = error as NSError
-                if ns.domain == NSPOSIXErrorDomain && ns.code == Int(EBUSY) {
-                    await recoverFromEBUSY(mountBookmark: mountBookmark, bookmark: bookmark)
+                if ns.domain == NSPOSIXErrorDomain && ns.code == Int(EBUSY),
+                   mountEntry(for: bookmark) == nil, !Task.isCancelled {
+                    removeLeftoverVolumeDirectory(for: mountBookmark)
                     mountURL = try await mountSingleVolumeAllowingExtensionAuthRetry(resource: resource)
                 } else {
                     throw error
                 }
             }
-            mounted[bookmark.id] = mountURL
+            if let entry = SystemMounts.classic548Mounts().first(where: {
+                $0.url.standardizedFileURL.path == mountURL.standardizedFileURL.path
+            }) {
+                mounted[bookmark.id] = MountBinding(bookmarkURL: bookmark.afpURLString, entry: entry)
+                verifiedConnections[entry] = !Task.isCancelled && generation == networkGeneration ? true : nil
+            }
             clearLastError(bookmark)
-            statusMessage = L10n.mounted(bookmark.displayName)
+            updateConnectionSummary()
             DiagnosticsLog.shared.info("Mounted at \(mountURL.path)")
-            presentInFinder(mountURL)
+            if !automatic { presentInFinder(mountURL) }
             onChange?()
+        } catch is CancellationError {
+            return
         } catch {
             let message = friendlyMessage(for: error)
             DiagnosticsLog.shared.error(error, context: "mount")
@@ -132,89 +191,201 @@ public final class MountController {
 
     /// Auto-connect path: mount() already retries RBS auth races; keep menu calm on failure.
     public func mountForAutoConnect(_ bookmark: Bookmark, password: String?) async {
-        if isMounted(bookmark) { return }
+        guard !Task.isCancelled, !busyBookmarks.contains(bookmark.id),
+              !manuallyDisconnected.contains(bookmark.id),
+              [.disconnected, .offline].contains(connectionState(for: bookmark)) else { return }
         statusMessage = L10n.connecting(bookmark.displayName)
         onChange?()
-        await mount(bookmark, password: password)
-        if !isMounted(bookmark) {
-            // Details stay in Diagnostics / latest.log — menu stays calm.
-            statusMessage = L10n.ready
-            onChange?()
-        }
-    }
-
-    /// Sync in-memory mount table with live classic548 mounts (survives app relaunch).
-    public func reconcileMountedVolumes() {
-        let bookmarks = BookmarkStore.shared.load()
-        var next: [UUID: URL] = [:]
-        for bookmark in bookmarks {
-            if let existing = SystemMounts.existingMount(for: bookmark) {
-                next[bookmark.id] = existing.url
-            } else if let url = mounted[bookmark.id], SystemMounts.isLiveMount(url.path) {
-                next[bookmark.id] = url
-            }
-        }
-        // Keep unknown live mounts mapped if we still have the id.
-        for (id, url) in mounted where next[id] == nil {
-            if SystemMounts.isLiveMount(url.path) {
-                next[id] = url
-            }
-        }
-        mounted = next
-        if next.isEmpty {
-            if statusMessage.hasPrefix("AFP ") || statusMessage.localizedCaseInsensitiveContains("failed") {
-                statusMessage = L10n.ready
-            }
-        } else if next.count == 1,
-                  let name = bookmarks.first(where: { next[$0.id] != nil })?.displayName
-        {
-            statusMessage = L10n.mounted(name)
-        } else {
-            statusMessage = L10n.mountedCount(next.count)
-        }
+        await mount(bookmark, password: password, automatic: true)
+        updateConnectionSummary()
         onChange?()
     }
 
-    public var hasLiveMounts: Bool {
-        !SystemMounts.classic548Mounts().isEmpty
-            || mounted.values.contains { SystemMounts.isLiveMount($0.path) }
+    func reconcileMountedVolumes(notify: Bool = true) {
+        let bookmarks = BookmarkStore.shared.load()
+        let entries = SystemMounts.classic548Mounts()
+        let currentEntries = Set(entries)
+        let previousConnections = verifiedConnections
+        verifiedConnections = verifiedConnections.filter { currentEntries.contains($0.key) }
+
+        var next: [UUID: MountBinding] = [:]
+        for bookmark in bookmarks {
+            let entry = mountEntry(for: bookmark, in: entries)
+            if let entry {
+                next[bookmark.id] = MountBinding(bookmarkURL: bookmark.afpURLString, entry: entry)
+            }
+        }
+        guard mounted != next || verifiedConnections != previousConnections else { return }
+        mounted = next
+        updateConnectionSummary(bookmarks)
+        if notify { onChange?() }
+    }
+
+    func invalidateConnectionChecks() {
+        networkGeneration += 1
+        manuallyDisconnected.removeAll()
+        verifiedConnections = verifiedConnections.filter { !$0.value }
+        reconcileMountedVolumes(notify: false)
+        updateConnectionSummary()
+        onChange?()
+    }
+
+    func verifyMountedVolumes() async {
+        reconcileMountedVolumes()
+        let knownEntries = Set(mounted.values.map(\.entry))
+        await verify(knownEntries)
+        guard !Task.isCancelled else { return }
+
+        let entriesInSystem = SystemMounts.classic548Mounts()
+        guard !Set(entriesInSystem).subtracting(knownEntries).isEmpty else { return }
+        let hosts = Set(BookmarkStore.shared.load().filter { bookmark in
+            mounted[bookmark.id] == nil && HostResolver.looksLikeLocalBonjour(bookmark.host)
+        }.map(\.host))
+        // Resolve Bonjour aliases only if there is an existing mount we have not identified.
+        guard !hosts.isEmpty else { return }
+        let resolved = await Task.detached {
+            Dictionary(uniqueKeysWithValues: hosts.map { ($0, HostResolver.preferredAFPHost($0)) })
+        }.value
+        guard !Task.isCancelled else { return }
+        resolvedHosts.merge(resolved) { _, new in new }
+        reconcileMountedVolumes()
+        await verify(Set(mounted.values.map(\.entry)).subtracting(knownEntries))
+    }
+
+    private func verify(_ entries: Set<SystemMounts.Entry>) async {
+        // Ignore cancelled checks and results for a volume since replaced at the same path.
+        let generation = networkGeneration
+        for entry in entries.subtracting(ejecting) {
+            guard !Task.isCancelled, generation == networkGeneration else { return }
+            if let result = await probe(entry), !Task.isCancelled, generation == networkGeneration {
+                applyProbeResult(result, to: entry)
+            }
+        }
+    }
+
+    private func probe(_ entry: SystemMounts.Entry) async -> Bool? {
+        guard let components = entry.afpComponents else { return nil }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while pendingProbes.contains(entry) {
+            guard ContinuousClock.now < deadline else { return false }
+            do {
+                try await Task.sleep(for: .milliseconds(200))
+            } catch {
+                return nil
+            }
+        }
+        guard !Task.isCancelled else { return nil }
+        pendingProbes.insert(entry)
+        let (results, result) = AsyncStream.makeStream(of: Bool.self, bufferingPolicy: .bufferingOldest(1))
+        probeQueue.async {
+            // Keep at most one outstanding IPC call per mount, even after the UI deadline.
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) {
+                result.yield(false)
+                result.finish()
+            }
+            let outcome = Result {
+                guard DaemonLauncher.shared.isRunning else { throw MountError.daemonNotRunning }
+                try AFPClient.probeExistingVolume(components)
+            }
+            Task { @MainActor in
+                self.pendingProbes.remove(entry)
+                switch outcome {
+                case .success:
+                    result.yield(true)
+                case .failure(let error):
+                    if self.verifiedConnections[entry] != false {
+                        DiagnosticsLog.shared.error(error, context: "AFP health check")
+                    }
+                    result.yield(false)
+                }
+                result.finish()
+            }
+        }
+        for await online in results { return online }
+        return nil
+    }
+
+    private func applyProbeResult(_ online: Bool, to entry: SystemMounts.Entry) {
+        reconcileMountedVolumes()
+        guard !ejecting.contains(entry), mounted.values.contains(where: { $0.entry == entry }),
+              verifiedConnections[entry] != online else { return }
+        verifiedConnections[entry] = online
+        updateConnectionSummary()
+        onChange?()
+    }
+
+    private func updateConnectionSummary(_ bookmarks: [Bookmark] = BookmarkStore.shared.load()) {
+        let connected = Set(mounted.values.map(\.entry).filter { verifiedConnections[$0] == true })
+        if connected.count == 1, let name = bookmarks.first(where: { bookmark in
+            mounted[bookmark.id].map { connected.contains($0.entry) } ?? false
+        })?.displayName {
+            statusMessage = L10n.mounted(name)
+        } else if !connected.isEmpty {
+            statusMessage = L10n.mountedCount(connected.count)
+        } else if mounted.values.contains(where: { verifiedConnections[$0.entry] == false }) {
+            statusMessage = L10n.offline
+        } else if !mounted.isEmpty {
+            statusMessage = L10n.checkingConnection
+        } else {
+            statusMessage = L10n.ready
+        }
+    }
+
+    func connectionState(for bookmark: Bookmark) -> ConnectionState {
+        guard let binding = mounted[bookmark.id], binding.bookmarkURL == bookmark.afpURLString else {
+            return .disconnected
+        }
+        switch verifiedConnections[binding.entry] {
+        case true?: return .connected
+        case false?: return .offline
+        case nil: return .checking
+        }
+    }
+
+    func isBusy(_ bookmark: Bookmark) -> Bool {
+        busyBookmarks.contains(bookmark.id)
+    }
+
+    private func mountEntry(for bookmark: Bookmark, in snapshot: [SystemMounts.Entry]? = nil) -> SystemMounts.Entry? {
+        let entries = snapshot ?? SystemMounts.classic548Mounts()
+        if let binding = mounted[bookmark.id], binding.bookmarkURL == bookmark.afpURLString,
+           entries.contains(binding.entry) {
+            return binding.entry
+        }
+        return SystemMounts.matchingMounts(for: bookmark, in: entries, resolvedHost: resolvedHosts[bookmark.host]).first
     }
 
     public func reveal(_ bookmark: Bookmark) {
-        guard let url = mounted[bookmark.id] ?? SystemMounts.existingMount(for: bookmark)?.url else {
-            statusMessage = L10n.notMounted
-            onChange?()
-            return
-        }
+        reconcileMountedVolumes()
+        guard !isBusy(bookmark), connectionState(for: bookmark) == .connected,
+              let url = mounted[bookmark.id]?.entry.url else { return }
         presentInFinder(url)
     }
 
     public func unmount(_ bookmark: Bookmark) async {
-        guard let url = mounted[bookmark.id] ?? SystemMounts.existingMount(for: bookmark)?.url else {
-            mounted.removeValue(forKey: bookmark.id)
-            statusMessage = L10n.notMounted
+        reconcileMountedVolumes()
+        guard connectionState(for: bookmark) == .connected,
+              let entry = mounted[bookmark.id]?.entry,
+              !busyBookmarks.contains(bookmark.id), ejecting.insert(entry).inserted else { return }
+        busyBookmarks.insert(bookmark.id)
+        manuallyDisconnected.insert(bookmark.id)
+        defer {
+            busyBookmarks.remove(bookmark.id)
+            ejecting.remove(entry)
             onChange?()
-            return
         }
+        onChange?()
         do {
-            // FSKit volumes are not diskutil "disks" — `eject` fails with
-            // "Failed to find disk". Use unmount, then force if busy.
-            try await eject(url: url, force: false)
-            mounted.removeValue(forKey: bookmark.id)
+            try await eject(entry)
+            manuallyDisconnected.insert(bookmark.id)
+            reconcileMountedVolumes()
             statusMessage = L10n.ejected(bookmark.displayName)
-            DiagnosticsLog.shared.info("Ejected \(url.path)")
-            onChange?()
+            DiagnosticsLog.shared.info("Ejected \(entry.mountPath)")
         } catch {
-            DiagnosticsLog.shared.error(error, context: "unmount")
-            // If the path is already gone from getmntinfo, treat as success.
-            if !SystemMounts.isLiveMount(url.path) {
-                mounted.removeValue(forKey: bookmark.id)
-                statusMessage = L10n.ejected(bookmark.displayName)
-                onChange?()
-                return
-            }
+            manuallyDisconnected.remove(bookmark.id)
+            reconcileMountedVolumes()
             statusMessage = friendlyMessage(for: error)
-            onChange?()
+            DiagnosticsLog.shared.error(error, context: "unmount")
         }
     }
 
@@ -222,7 +393,7 @@ public final class MountController {
     /// Runs diskutil off the main thread with a hard timeout so quit cannot hang forever.
     public func unmountAllSync() {
         let urls = Set(
-            mounted.values.map(\.path) + SystemMounts.classic548Mounts().map(\.mountPath)
+            mounted.values.map(\.entry.mountPath) + SystemMounts.classic548Mounts().map(\.mountPath)
         ).map { URL(fileURLWithPath: $0) }
         let group = DispatchGroup()
         group.enter()
@@ -247,13 +418,6 @@ public final class MountController {
     public func resetStatusForLaunch() {
         statusMessage = L10n.ready
         onChange?()
-    }
-
-    public func isMounted(_ bookmark: Bookmark) -> Bool {
-        if let url = mounted[bookmark.id], SystemMounts.isLiveMount(url.path) {
-            return true
-        }
-        return SystemMounts.existingMount(for: bookmark) != nil
     }
 
     private func mountSingleVolume(resource: FSGenericURLResource) async throws -> URL {
@@ -291,15 +455,17 @@ public final class MountController {
         ]
         var lastError: Error?
         for (attempt, delay) in delaysNs.enumerated() {
+            try Task.checkCancellation()
             if delay > 0 {
                 DiagnosticsLog.shared.info(
                     "FSKit extension auth retry \(attempt)/\(delaysNs.count - 1) after \(delay / 1_000_000)ms"
                 )
-                try? await Task.sleep(nanoseconds: delay)
+                try await Task.sleep(nanoseconds: delay)
                 reassertExtensionElection()
                 // Nudge FSKit's extension list so pkd/fskit_agent refresh the appex.
                 _ = try? await FSClient.shared.installedExtensions
             }
+            try Task.checkCancellation()
             do {
                 return try await mountSingleVolume(resource: resource)
             } catch {
@@ -346,64 +512,20 @@ public final class MountController {
 
     private func expectedVolumeURL(for bookmark: Bookmark) -> URL? {
         let name = bookmark.volume.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return nil }
-        return URL(fileURLWithPath: "/Volumes/\(name)")
-    }
-
-    /// Force-unmount every identity-matched live mount (incl. `/Volumes/Name 1`), then
-    /// clear an empty leftover `/Volumes/Name` directory that is not in getmntinfo.
-    private func recoverFromEBUSY(mountBookmark: Bookmark, bookmark: Bookmark) async {
-        var seen = Set<String>()
-        var staleURLs: [URL] = []
-        for candidate in SystemMounts.matchingMounts(for: mountBookmark)
-            + SystemMounts.matchingMounts(for: bookmark)
-        {
-            let path = URL(fileURLWithPath: candidate.mountPath).standardizedFileURL.path
-            guard seen.insert(path).inserted else { continue }
-            staleURLs.append(candidate.url)
-        }
-
-        if staleURLs.isEmpty {
-            DiagnosticsLog.shared.info(
-                "EBUSY — no live classic548 mount matched identity; clearing leftover volume dir then retry"
-            )
-        } else {
-            for url in staleURLs {
-                DiagnosticsLog.shared.info("EBUSY — force-unmounting matched \(url.path) then retry")
-                try? await eject(url: url, force: true)
-            }
-        }
-
-        removeLeftoverVolumeDirectory(for: mountBookmark)
+        guard !name.isEmpty, name != ".", name != "..", !name.contains("/") else { return nil }
+        return URL(fileURLWithPath: "/Volumes/\(name)", isDirectory: true)
     }
 
     /// Best-effort `rmdir` of `/Volumes/{volume}` when it exists on disk but is not mounted.
     private func removeLeftoverVolumeDirectory(for bookmark: Bookmark) {
         guard let expected = expectedVolumeURL(for: bookmark) else { return }
         let path = expected.path
-        guard FileManager.default.fileExists(atPath: path) else { return }
         guard !SystemMounts.isMountedPath(path) else { return }
-
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
-            return
-        }
-
-        // Refuse non-empty leftovers — only clear the empty ghost that blocks the name.
-        if let contents = try? FileManager.default.contentsOfDirectory(atPath: path), !contents.isEmpty {
-            DiagnosticsLog.shared.info(
-                "Leftover \(path) is not empty (\(contents.count) entries) — leaving in place"
-            )
-            return
-        }
-
-        do {
-            try FileManager.default.removeItem(at: expected)
+        // rmdir refuses non-empty directories and mount points, even if they changed since the snapshot.
+        if path.withCString({ Darwin.rmdir($0) }) == 0 {
             DiagnosticsLog.shared.info("Removed empty leftover volume directory \(path)")
-        } catch {
-            DiagnosticsLog.shared.info(
-                "Could not remove leftover \(path): \(error.localizedDescription)"
-            )
+        } else if errno != ENOENT {
+            DiagnosticsLog.shared.info("Could not remove leftover \(path): \(String(cString: strerror(errno)))")
         }
     }
 
@@ -622,10 +744,9 @@ public final class MountController {
         return "\(ns.localizedDescription) [\(ns.domain) \(ns.code)]"
     }
 
-    private func eject(url: URL, force: Bool) async throws {
-        // Already gone from the mount table — nothing to do (common after Finder eject
-        // or when EBUSY recovery pointed at a leftover /Volumes/{name} directory).
-        if !SystemMounts.isLiveMount(url.path) && !SystemMounts.isMountedPath(url.path) {
+    private func eject(_ expected: SystemMounts.Entry, allowForceFallback: Bool = true) async throws {
+        let url = expected.url
+        if !SystemMounts.classic548Mounts().contains(expected) {
             DiagnosticsLog.shared.info("eject \(url.path): already not mounted")
             return
         }
@@ -633,35 +754,23 @@ public final class MountController {
         // Ask Finder to release the folder before unmount.
         NSWorkspace.shared.noteFileSystemChanged(url.path)
 
-        let attempts: [[String]] = {
-            if force {
-                return [
-                    ["unmount", "force", url.path],
-                    ["unmount", "force", url.path]
-                ]
-            }
-            return [
-                ["unmount", url.path],
-                ["unmount", "force", url.path]
-            ]
-        }()
+        let regular = ["unmount", url.path]
+        let attempts = allowForceFallback ? [regular, ["unmount", "force", url.path]] : [regular]
 
         var lastText = ""
         for args in attempts {
+            guard SystemMounts.classic548Mounts().contains(expected) else { return }
             let result = await runDiskutil(args)
             lastText = result.text
             if result.status == 0 || unmountOutputMeansAlreadyGone(result.text) {
                 // Wait briefly for the mount table to drop the entry.
                 for _ in 0..<20 {
-                    if !SystemMounts.isLiveMount(url.path) && !SystemMounts.isMountedPath(url.path) {
+                    if !SystemMounts.classic548Mounts().contains(expected) {
                         return
                     }
                     try? await Task.sleep(nanoseconds: 50_000_000)
                 }
-                if !SystemMounts.isLiveMount(url.path) && !SystemMounts.isMountedPath(url.path) {
-                    return
-                }
-                if unmountOutputMeansAlreadyGone(result.text) {
+                if !SystemMounts.classic548Mounts().contains(expected) {
                     return
                 }
                 continue
@@ -670,17 +779,20 @@ public final class MountController {
             try? await Task.sleep(nanoseconds: 150_000_000)
         }
 
+        guard SystemMounts.classic548Mounts().contains(expected) else { return }
+        guard allowForceFallback else {
+            DiagnosticsLog.shared.error("Unmount failed for \(url.path): \(lastText)")
+            throw POSIXError(.EBUSY)
+        }
+
         // Last resort: umount(8) — often EPERM for FSKit; still try.
-        let umount = await runProcess(
-            "/sbin/umount",
-            force ? ["-f", url.path] : [url.path]
-        )
+        let umount = await runProcess("/sbin/umount", [url.path])
         if umount.status == 0 || unmountOutputMeansAlreadyGone(umount.text) {
             return
         }
 
         // Only surface EBUSY when the path is still listed in getmntinfo.
-        if !SystemMounts.isLiveMount(url.path) && !SystemMounts.isMountedPath(url.path) {
+        if !SystemMounts.classic548Mounts().contains(expected) {
             DiagnosticsLog.shared.info(
                 "eject \(url.path): tools failed but path not in mount table — treating as success"
             )
@@ -710,7 +822,7 @@ public final class MountController {
     }
 
     /// Pipe-safe process runner: drain stdout/stderr concurrently while waiting, with timeout.
-    private static func runProcessSync(
+    nonisolated private static func runProcessSync(
         _ launchPath: String,
         _ arguments: [String],
         timeout: TimeInterval

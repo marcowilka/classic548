@@ -1,12 +1,13 @@
 import AFPBridge
 import Foundation
 
-/// Live FSKit mounts belonging to ClassicAFP (`fstypename == classic548`).
+/// FSKit mount-table entries belonging to ClassicAFP (`fstypename == classic548`).
 public enum SystemMounts {
-    public struct Entry: Sendable {
+    public struct Entry: Hashable, Sendable {
         public let mountPath: String
         public let from: String // e.g. afp://user@host/volume
-        public var url: URL { URL(fileURLWithPath: mountPath) }
+        fileprivate let fileSystemID: [Int32]
+        public var url: URL { URL(fileURLWithPath: mountPath, isDirectory: true) }
 
         public var afpComponents: AFPURLComponents? {
             SystemMounts.parseMountFrom(from)
@@ -36,22 +37,14 @@ public enum SystemMounts {
                     String(cString: $0)
                 }
             }
-            entries.append(Entry(mountPath: on, from: from))
+            entries.append(Entry(mountPath: on, from: from, fileSystemID: [st.f_fsid.val.0, st.f_fsid.val.1]))
         }
         return entries
     }
 
-    /// True when `path` appears in getmntinfo as a classic548 mount (not merely `stat`-able).
-    public static func isLiveMount(_ path: String) -> Bool {
-        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
-        return classic548Mounts().contains {
-            URL(fileURLWithPath: $0.mountPath).standardizedFileURL.path == normalized
-        }
-    }
-
     /// True when any getmntinfo entry (any fstype) uses this mount-on path.
     public static func isMountedPath(_ path: String) -> Bool {
-        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+        let normalized = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.path
         var mntbuf: UnsafeMutablePointer<statfs>?
         let count = getmntinfo(&mntbuf, MNT_NOWAIT)
         guard count > 0, let mntbuf else { return false }
@@ -61,7 +54,7 @@ public enum SystemMounts {
                     String(cString: $0)
                 }
             }
-            if URL(fileURLWithPath: on).standardizedFileURL.path == normalized {
+            if URL(fileURLWithPath: on, isDirectory: true).standardizedFileURL.path == normalized {
                 return true
             }
         }
@@ -92,25 +85,18 @@ public enum SystemMounts {
         return nil
     }
 
-    /// Match a bookmark to an existing classic548 mount by host/port/volume/user only.
-    public static func existingMount(for bookmark: Bookmark) -> Entry? {
-        matchingMounts(for: bookmark).first
-    }
-
-    /// All live classic548 mounts that match bookmark identity (includes `/Volumes/Name 1`).
-    public static func matchingMounts(for bookmark: Bookmark) -> [Entry] {
-        let mounts = classic548Mounts()
+    /// Match by host, port, volume and user within one mount-table snapshot.
+    public static func matchingMounts(for bookmark: Bookmark, in mounts: [Entry], resolvedHost: String? = nil) -> [Entry] {
         let volume = bookmark.volume.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !volume.isEmpty else { return [] }
 
-        let hosts = allowedHosts(for: bookmark)
+        let hosts = [bookmark.host, resolvedHost ?? bookmark.host]
         let port = bookmark.port == 0 ? 548 : bookmark.port
         let user = bookmark.guestAccess
             ? ""
             : bookmark.username.trimmingCharacters(in: .whitespacesAndNewlines)
 
         return mounts.filter { entry in
-            guard isLiveMount(entry.mountPath) else { return false }
             guard let parsed = entry.afpComponents else { return false }
             guard parsed.volume.caseInsensitiveCompare(volume) == .orderedSame else { return false }
             let parsedPort = parsed.port == 0 ? 548 : parsed.port
@@ -121,14 +107,5 @@ public enum SystemMounts {
             let parsedUser = parsed.username.trimmingCharacters(in: .whitespacesAndNewlines)
             return parsedUser.caseInsensitiveCompare(user) == .orderedSame
         }
-    }
-
-    private static func allowedHosts(for bookmark: Bookmark) -> [String] {
-        var hosts = [bookmark.host]
-        let preferred = HostResolver.preferredAFPHost(bookmark.host)
-        if preferred.caseInsensitiveCompare(bookmark.host) != .orderedSame {
-            hosts.append(preferred)
-        }
-        return hosts
     }
 }

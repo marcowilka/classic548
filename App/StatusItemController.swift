@@ -1,8 +1,19 @@
 import AppKit
 
 @MainActor
-final class StatusItemController {
+final class StatusItemController: NSObject, NSMenuDelegate {
+    private struct FavoriteItems {
+        let status: NSMenuItem
+        let connect: NSMenuItem
+        let reveal: NSMenuItem
+        let eject: NSMenuItem
+    }
+
     private let statusItem: NSStatusItem
+    private let menu = NSMenu()
+    private var isMenuOpen = false
+    private var summaryItem: NSMenuItem?
+    private var favoriteItems: [UUID: FavoriteItems] = [:]
     private let bonjour: BonjourBrowser
     private var preferencesWindow: PreferencesWindowController?
     private var diagnosticsWindow: DiagnosticsWindowController?
@@ -10,6 +21,9 @@ final class StatusItemController {
     init(bonjour: BonjourBrowser) {
         self.bonjour = bonjour
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        super.init()
+        menu.delegate = self
+        statusItem.menu = menu
         if let button = statusItem.button {
             button.image = NSImage(systemSymbolName: "externaldrive.connected.to.line.below", accessibilityDescription: "ClassicAFP")
             button.image?.isTemplate = true
@@ -25,7 +39,10 @@ final class StatusItemController {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.rebuildMenu() }
+            Task { @MainActor in
+                MountController.shared.reconcileMountedVolumes(notify: false)
+                self?.rebuildMenu()
+            }
         }
     }
 
@@ -39,54 +56,61 @@ final class StatusItemController {
     }
 
     func rebuildMenu() {
-        let menu = NSMenu()
+        let bookmarks = BookmarkStore.shared.load()
+        if isMenuOpen {
+            updateConnectionItems(for: bookmarks)
+            return
+        }
+        menu.removeAllItems()
+        favoriteItems.removeAll()
         let status = NSMenuItem(title: MountController.shared.statusMessage, action: nil, keyEquivalent: "")
+        summaryItem = status
         status.isEnabled = false
         menu.addItem(status)
         menu.addItem(.separator())
 
-        let bookmarks = BookmarkStore.shared.load()
         if bookmarks.isEmpty {
             let empty = NSMenuItem(title: L10n.noFavorites, action: nil, keyEquivalent: "")
             empty.isEnabled = false
             menu.addItem(empty)
         } else {
             for bookmark in bookmarks {
-                let mounted = MountController.shared.isMounted(bookmark)
                 let idString = bookmark.id.uuidString
 
                 let favorite = NSMenuItem(title: bookmark.displayName, action: nil, keyEquivalent: "")
                 let submenu = NSMenu()
+                submenu.autoenablesItems = false
+                let status = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+                status.isEnabled = false
+                submenu.addItem(status)
 
                 let connect = NSMenuItem(
                     title: L10n.connect,
-                    action: #selector(toggleBookmark(_:)),
+                    action: #selector(connectBookmark(_:)),
                     keyEquivalent: ""
                 )
                 connect.target = self
                 connect.representedObject = idString
-                connect.isEnabled = !mounted
                 submenu.addItem(connect)
 
-                if mounted {
-                    let reveal = NSMenuItem(
-                        title: L10n.openInFinder,
-                        action: #selector(revealBookmark(_:)),
-                        keyEquivalent: ""
-                    )
-                    reveal.target = self
-                    reveal.representedObject = idString
-                    submenu.addItem(reveal)
+                let reveal = NSMenuItem(
+                    title: L10n.openInFinder,
+                    action: #selector(revealBookmark(_:)),
+                    keyEquivalent: ""
+                )
+                reveal.target = self
+                reveal.representedObject = idString
+                submenu.addItem(reveal)
 
-                    let eject = NSMenuItem(
-                        title: L10n.eject,
-                        action: #selector(toggleBookmark(_:)),
-                        keyEquivalent: ""
-                    )
-                    eject.target = self
-                    eject.representedObject = idString
-                    submenu.addItem(eject)
-                }
+                let eject = NSMenuItem(
+                    title: L10n.eject,
+                    action: #selector(disconnectBookmark(_:)),
+                    keyEquivalent: ""
+                )
+                eject.target = self
+                eject.representedObject = idString
+                submenu.addItem(eject)
+                favoriteItems[bookmark.id] = FavoriteItems(status: status, connect: connect, reveal: reveal, eject: eject)
 
                 favorite.submenu = submenu
                 menu.addItem(favorite)
@@ -125,44 +149,76 @@ final class StatusItemController {
         let quit = NSMenuItem(title: L10n.quit, action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         menu.addItem(quit)
 
-        statusItem.menu = menu
+        updateConnectionItems(for: bookmarks)
     }
 
-    @objc private func toggleBookmark(_ sender: NSMenuItem) {
-        guard let idString = sender.representedObject as? String,
-              let id = UUID(uuidString: idString),
-              let bookmark = BookmarkStore.shared.load().first(where: { $0.id == id })
-        else { return }
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        MountController.shared.reconcileMountedVolumes(notify: false)
+        rebuildMenu()
+    }
 
-        Task {
-            if MountController.shared.isMounted(bookmark) {
-                await MountController.shared.unmount(bookmark)
-            } else {
-                if bookmark.guestAccess {
-                    await MountController.shared.mount(bookmark, password: nil)
-                } else {
-                    let servers = [bookmark.host, HostResolver.preferredAFPHost(bookmark.host)]
-                    let password = KeychainStore.password(
-                        account: bookmark.username,
-                        servers: servers,
-                        port: bookmark.port
-                    )
-                    if password == nil, !bookmark.username.isEmpty {
-                        promptPassword(for: bookmark)
-                    } else {
-                        await MountController.shared.mount(bookmark, password: password)
-                    }
-                }
-            }
-            rebuildMenu()
+    func menuWillOpen(_ menu: NSMenu) {
+        isMenuOpen = true
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        isMenuOpen = false
+    }
+
+    private func updateConnectionItems(for bookmarks: [Bookmark]) {
+        let controller = MountController.shared
+        summaryItem?.title = controller.statusMessage
+        for bookmark in bookmarks {
+            guard let items = favoriteItems[bookmark.id] else { continue }
+            let state = controller.connectionState(for: bookmark)
+            let busy = controller.isBusy(bookmark)
+            items.status.isHidden = state != .offline && state != .checking
+            items.status.title = state == .offline ? L10n.offline : L10n.checkingConnection
+            items.connect.isEnabled = !busy && (state == .disconnected || state == .offline)
+            items.reveal.isHidden = state != .connected
+            items.reveal.isEnabled = !busy
+            items.eject.isHidden = state != .connected
+            items.eject.isEnabled = !busy
         }
     }
 
-    @objc private func revealBookmark(_ sender: NSMenuItem) {
+    private func bookmark(for sender: NSMenuItem) -> Bookmark? {
         guard let idString = sender.representedObject as? String,
-              let id = UUID(uuidString: idString),
-              let bookmark = BookmarkStore.shared.load().first(where: { $0.id == id })
-        else { return }
+              let id = UUID(uuidString: idString) else { return nil }
+        return BookmarkStore.shared.load().first(where: { $0.id == id })
+    }
+
+    @objc private func connectBookmark(_ sender: NSMenuItem) {
+        guard let bookmark = bookmark(for: sender) else { return }
+
+        Task {
+            let controller = MountController.shared
+            controller.reconcileMountedVolumes()
+            let state = controller.connectionState(for: bookmark)
+            guard !controller.isBusy(bookmark), state == .disconnected || state == .offline else { return }
+            if bookmark.guestAccess {
+                await controller.mount(bookmark, password: nil)
+            } else {
+                let password = await Task.detached {
+                    let servers = [bookmark.host, HostResolver.preferredAFPHost(bookmark.host)]
+                    return KeychainStore.password(account: bookmark.username, servers: servers, port: bookmark.port)
+                }.value
+                if password == nil, !bookmark.username.isEmpty {
+                    promptPassword(for: bookmark)
+                } else {
+                    await controller.mount(bookmark, password: password)
+                }
+            }
+        }
+    }
+
+    @objc private func disconnectBookmark(_ sender: NSMenuItem) {
+        guard let bookmark = bookmark(for: sender) else { return }
+        Task { await MountController.shared.unmount(bookmark) }
+    }
+
+    @objc private func revealBookmark(_ sender: NSMenuItem) {
+        guard let bookmark = bookmark(for: sender) else { return }
         MountController.shared.reveal(bookmark)
     }
 

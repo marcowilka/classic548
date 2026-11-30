@@ -256,6 +256,34 @@ int afp_shim_statfs(AFPVolumeHandle *volume, const char *path, const AFPShimURL 
     return rc;
 }
 
+int afp_shim_probe_existing_volume(const AFPShimURL *url)
+{
+    struct afpc_url parsed;
+    afpc_server_t server = NULL;
+    afpc_volume_t volume = NULL;
+    struct statvfs stats;
+    if (!url) {
+        return -EINVAL;
+    }
+    int rc = fill_url(&parsed, url);
+    if (rc != 0) {
+        return rc;
+    }
+
+    /* Resume and look up the attached volume without taking ownership of either. */
+    unsigned int uams = parsed.username[0] ? afp_shim_default_uams() : afp_shim_guest_uams();
+    parsed.password[0] = '\0';
+    rc = afp_sl_resume(&parsed, uams, &server, NULL);
+    if (rc == 0) {
+        rc = server ? afp_sl_getvolid(server, &parsed, &volume) : -ENOTCONN;
+    }
+    if (rc == 0) {
+        rc = volume ? afp_sl_statfs(&volume, "/", &parsed, &stats) : -ENOTCONN;
+    }
+    afp_sl_url_clear(&parsed);
+    return rc;
+}
+
 int afp_shim_readdir(AFPVolumeHandle *volume, const char *path, const AFPShimURL *url,
                      int start, int count, AFPShimDirEntry *out_entries, unsigned int *out_count, int *out_eod)
 {
